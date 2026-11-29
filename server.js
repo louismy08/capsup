@@ -13,6 +13,7 @@ for (const k of ["JWT_SECRET", "STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET", "PR
   if (!process.env[k]) { console.error("Variable d'environnement manquante : " + k); process.exit(1); }
 }
 const { JWT_SECRET, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, PRICE_MONTHLY, PRICE_ANNUAL } = process.env;
+if (JWT_SECRET.length < 32) { console.error("JWT_SECRET trop court : 32 caractères minimum (idéalement 64 hexadécimaux aléatoires)."); process.exit(1); }
 const BASE_URL = process.env.BASE_URL || "http://localhost:3000";
 const PORT = process.env.PORT || 3000;
 
@@ -63,18 +64,24 @@ const q = {
 const PLAN_BY_PRICE = { [PRICE_MONTHLY]: "monthly", [PRICE_ANNUAL]: "annual" };
 const LABEL = { free: "Gratuit", monthly: "Premium", annual: "Premium annuel" };
 
-const hash = (pw, salt) => crypto.scryptSync(pw, salt, 64).toString("hex");
-function checkPw(pw, salt, h) {
-  const a = Buffer.from(hash(pw, salt), "hex"), b = Buffer.from(h, "hex");
+// scrypt asynchrone : ne bloque pas le serveur pendant le hachage (mêmes paramètres qu'avant, les mots de passe existants restent valides)
+const hash = (pw, salt) => new Promise((ok, ko) => crypto.scrypt(pw, salt, 64, (e, k) => (e ? ko(e) : ok(k.toString("hex")))));
+async function checkPw(pw, salt, h) {
+  const a = Buffer.from(await hash(pw, salt), "hex"), b = Buffer.from(h, "hex");
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
-const COOKIE = { httpOnly: true, sameSite: "lax", secure: BASE_URL.startsWith("https"), maxAge: 30 * 864e5 };
-const sign = (id) => jwt.sign({ id }, JWT_SECRET, { expiresIn: "30d" });
+const DUMMY_SALT = crypto.randomBytes(16).toString("hex");
+const SECURE = BASE_URL.startsWith("https");
+const CNAME = SECURE ? "__Host-t" : "t";
+const COOKIE = { httpOnly: true, sameSite: "lax", secure: SECURE, path: "/", maxAge: 30 * 864e5 };
+// Le jeton contient une empreinte du mot de passe : changer le mot de passe déconnecte toutes les anciennes sessions
+const pwv = (u) => sha(u.pw).slice(0, 16);
+const sign = (u) => jwt.sign({ id: u.id, v: pwv(u) }, JWT_SECRET, { expiresIn: "30d", algorithm: "HS256" });
 function auth(req, res, next) {
   try {
-    const { id } = jwt.verify(req.cookies.t, JWT_SECRET);
-    const u = q.byId.get(id);
-    if (!u) throw new Error("inconnu");
+    const p = jwt.verify(req.cookies[CNAME], JWT_SECRET, { algorithms: ["HS256"] });
+    const u = q.byId.get(p.id);
+    if (!u || p.v !== pwv(u)) throw new Error("inconnu");
     req.user = u;
     next();
   } catch (e) { res.status(401).json({ error: "Non connecté." }); }
@@ -122,6 +129,7 @@ app.post("/api/webhook", express.raw({ type: "application/json" }), async (req, 
   catch (e) { console.error("Webhook :", e); res.status(500).send("Erreur"); }
 });
 
+app.disable("x-powered-by");
 app.use(helmet({
   contentSecurityPolicy: {
     directives: {
@@ -130,37 +138,71 @@ app.use(helmet({
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", "data:"],
       connectSrc: ["'self'"],
+      fontSrc: ["'self'", "data:"],
       objectSrc: ["'none'"],
+      baseUri: ["'self'"],
+      formAction: ["'self'"],
       frameAncestors: ["'none'"],
-      upgradeInsecureRequests: null
+      upgradeInsecureRequests: SECURE ? [] : null
     }
-  }
+  },
+  strictTransportSecurity: { maxAge: 63072000, includeSubDomains: true, preload: true },
+  referrerPolicy: { policy: "no-referrer" },
+  crossOriginResourcePolicy: { policy: "same-origin" }
 }));
+app.use((req, res, next) => {
+  res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()");
+  if (req.path.startsWith("/api/")) res.setHeader("Cache-Control", "no-store");
+  next();
+});
 app.use(express.json({ limit: "600kb" }));
 app.use(cookieParser());
 
-const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false });
+// Protection CSRF : toute requête qui modifie des données doit venir de notre propre site
+const SITE_ORIGIN = new URL(BASE_URL).origin;
+app.use("/api", (req, res, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(req.method)) return next();
+  const o = req.headers.origin || (req.headers.referer ? (() => { try { return new URL(req.headers.referer).origin; } catch (e) { return "x"; } })() : "");
+  let same = !o || o === SITE_ORIGIN;
+  if (!same) { try { same = new URL(o).host === req.headers.host; } catch (e) { same = false; } }
+  if (!same) return res.status(403).json({ error: "Origine refusée." });
+  next();
+});
 
-app.post("/api/signup", limiter, (req, res) => {
+const limiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 40, standardHeaders: true, legacyHeaders: false });
+// Limite par adresse e-mail (contre le « credential stuffing » depuis plusieurs IP) : 8 échecs / 15 min
+const loginByEmail = rateLimit({
+  windowMs: 15 * 60 * 1000, max: 8, skipSuccessfulRequests: true, standardHeaders: false, legacyHeaders: false,
+  keyGenerator: (req) => "e:" + String((req.body && req.body.email) || "").trim().toLowerCase().slice(0, 254),
+  validate: { keyGeneratorIpFallback: false },
+  message: { error: "Trop de tentatives pour ce compte. Réessaie dans 15 minutes ou utilise « Mot de passe oublié »." }
+});
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+app.post("/api/signup", limiter, wrap(async (req, res) => {
   const b = req.body || {};
   const email = String(b.email || "").trim().toLowerCase();
   const nom = String(b.nom || "").trim().slice(0, 30);
   const pw = String(b.password || "");
   const st = cleanState(b.state) || "{}";
-  if (!nom || !/^\S+@\S+\.\S+$/.test(email) || pw.length < 8)
+  if (!nom || email.length > 254 || !/^\S+@\S+\.\S+$/.test(email) || pw.length < 8 || pw.length > 200)
     return res.status(400).json({ error: "Prénom, e-mail valide et mot de passe de 8 caractères minimum requis." });
   if (q.byEmail.get(email)) return res.status(409).json({ error: "Un compte existe déjà avec cet e-mail." });
   const salt = crypto.randomBytes(16).toString("hex");
-  const info = q.insert.run(email, nom, salt, hash(pw, salt), st, Date.now());
-  res.cookie("t", sign(info.lastInsertRowid), COOKIE).json(view(q.byId.get(info.lastInsertRowid)));
-});
+  const info = q.insert.run(email, nom, salt, await hash(pw, salt), st, Date.now());
+  const nu = q.byId.get(info.lastInsertRowid);
+  res.cookie(CNAME, sign(nu), COOKIE).json(view(nu));
+}));
 
-app.post("/api/login", limiter, (req, res) => {
+app.post("/api/login", limiter, loginByEmail, wrap(async (req, res) => {
   const b = req.body || {};
+  const pw = String(b.password || "").slice(0, 200);
   const u = q.byEmail.get(String(b.email || "").trim().toLowerCase());
-  if (!u || !checkPw(String(b.password || ""), u.salt, u.pw)) return res.status(401).json({ error: "E-mail ou mot de passe incorrect." });
-  res.cookie("t", sign(u.id), COOKIE).json(view(u));
-});
+  // Même durée de calcul que le compte existe ou non : on ne révèle pas quels e-mails sont inscrits
+  const ok = u ? await checkPw(pw, u.salt, u.pw) : (await hash(pw, DUMMY_SALT), false);
+  if (!ok) return res.status(401).json({ error: "E-mail ou mot de passe incorrect." });
+  res.cookie(CNAME, sign(u), COOKIE).json(view(u));
+}));
 
 // ---- Mot de passe oublié : lien à usage unique valable 1 heure, envoyé par e-mail (Resend) ----
 const forgotLimit = rateLimit({ windowMs: 60 * 60 * 1000, max: 8, standardHeaders: true, legacyHeaders: false, message: { error: "Trop de demandes, réessaie plus tard." } });
@@ -191,17 +233,18 @@ app.post("/api/forgot", forgotLimit, async (req, res) => {
   } catch (e) { console.error("Forgot :", e.message); }
   res.json(OK);
 });
-app.post("/api/reset", limiter, (req, res) => {
+app.post("/api/reset", limiter, wrap(async (req, res) => {
   const token = String((req.body && req.body.token) || "");
   const pw = String((req.body && req.body.password) || "");
-  if (pw.length < 8) return res.status(400).json({ error: "Mot de passe : 8 caractères minimum." });
+  if (pw.length < 8 || pw.length > 200) return res.status(400).json({ error: "Mot de passe : entre 8 et 200 caractères." });
   const t = token ? q.tokGet.get(sha(token)) : null;
   if (!t || t.expires < Date.now()) return res.status(400).json({ error: "Lien invalide ou expiré. Fais une nouvelle demande." });
   const salt = crypto.randomBytes(16).toString("hex");
-  q.setPw.run(salt, hash(pw, salt), t.user_id);
+  q.setPw.run(salt, await hash(pw, salt), t.user_id);
   q.tokDelUser.run(t.user_id);
-  res.cookie("t", sign(t.user_id), COOKIE).json(view(q.byId.get(t.user_id)));
-});
+  const nu = q.byId.get(t.user_id);
+  res.cookie(CNAME, sign(nu), COOKIE).json(view(nu));
+}));
 
 // ---- Limite de sessions QCM des comptes gratuits, appliquée côté serveur ----
 app.post("/api/qcm/start", auth, (req, res) => {
@@ -214,7 +257,7 @@ app.post("/api/qcm/start", auth, (req, res) => {
   res.json({ used: n + 1, left: FREE_QCM_PER_DAY - n - 1 });
 });
 
-app.post("/api/logout", (req, res) => res.clearCookie("t").json({ ok: true }));
+app.post("/api/logout", (req, res) => res.clearCookie(CNAME, { path: "/", httpOnly: true, sameSite: "lax", secure: SECURE }).json({ ok: true }));
 app.get("/api/me", auth, (req, res) => res.json(view(req.user)));
 
 app.put("/api/state", auth, (req, res) => {
@@ -292,9 +335,17 @@ app.post("/api/portal", auth, async (req, res) => {
 app.delete("/api/account", auth, async (req, res) => {
   try { if (req.user.stripe_sub) await stripe.subscriptions.cancel(req.user.stripe_sub); } catch (e) { console.error("Résiliation :", e.message); }
   q.del.run(req.user.id);
-  res.clearCookie("t").json({ ok: true });
+  res.clearCookie(CNAME, { path: "/", httpOnly: true, sameSite: "lax", secure: SECURE }).json({ ok: true });
 });
 
 app.get("/healthz", (req, res) => res.send("ok"));
-app.use(express.static(path.join(__dirname, "public"), { extensions: ["html"] }));
+app.use(express.static(path.join(__dirname, "public"), { extensions: ["html"], dotfiles: "ignore", index: "index.html" }));
+// Erreurs : jamais de trace ni de détail technique renvoyés au visiteur
+app.use((err, req, res, next) => {
+  if (err && (err.type === "entity.parse.failed" || err.type === "entity.too.large")) return res.status(400).json({ error: "Requête invalide." });
+  console.error("Erreur :", err && err.message);
+  if (res.headersSent) return next(err);
+  res.status(500).json({ error: "Erreur serveur." });
+});
+process.on("unhandledRejection", (e) => console.error("unhandledRejection :", e && e.message));
 app.listen(PORT, () => console.log("CAP SUP sur " + BASE_URL + " (port " + PORT + ")"));
